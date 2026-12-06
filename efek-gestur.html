@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Efek Gestur</title>
+<style>
+  :root{--ink:#0c0b10;--paper:#f6f4f8;--coral:#ff4d6d}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--ink);color:var(--paper);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+  #stage{position:fixed;inset:0}
+  #stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+  #stage video{object-fit:cover}
+  #stage.mirror video,#stage.mirror canvas{transform:scaleX(-1)}
+  #pill{position:fixed;left:50%;transform:translateX(-50%);top:calc(env(safe-area-inset-top,0px) + 14px);padding:8px 16px;border-radius:999px;background:rgba(12,11,16,.62);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);font-size:15px;white-space:nowrap;transition:background .5s,box-shadow .5s}
+  #flip{position:fixed;right:14px;top:calc(env(safe-area-inset-top,0px) + 10px);width:44px;height:44px;border-radius:50%;border:0;color:var(--paper);font-size:20px;background:rgba(12,11,16,.62);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);display:none}
+  #hint{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 16px);display:flex;justify-content:center;gap:8px;padding:0 12px;flex-wrap:wrap}
+  #hint span{padding:7px 12px;border-radius:12px;background:rgba(12,11,16,.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font-size:13px}
+  #intro{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:32px;text-align:center;background:var(--ink)}
+  #intro h1{margin:0;font-size:clamp(30px,8vw,48px);line-height:1.1;font-weight:800;letter-spacing:-.02em}
+  #intro p{margin:0;max-width:32ch;line-height:1.5;color:#b9b4c4}
+  #intro small{max-width:34ch;color:#8d879b;line-height:1.4}
+  #go{border:0;border-radius:16px;padding:16px 28px;font-size:17px;font-weight:700;color:var(--ink);background:var(--paper);cursor:pointer}
+  #go:disabled{opacity:.6}
+  #err{color:var(--coral);min-height:1.4em;max-width:34ch;font-size:14px}
+  #intro.hide{display:none}
+</style>
+</head>
+<body>
+<div id="stage" class="mirror"><video id="v" playsinline muted autoplay></video><canvas id="c"></canvas></div>
+<div id="pill">Tunjukkan gestur ke kamera</div>
+<button id="flip" aria-label="Ganti kamera">⟲</button>
+<div id="hint"><span>👎 Hujan</span><span>🫶 Hati (dua tangan)</span><span>🤘 Neon dugem</span></div>
+<div id="intro">
+  <h1>Efek gestur</h1>
+  <p>Gerakkan tangan di depan kamera, efeknya muncul sendiri. Nyalakan volume untuk efek neon.</p>
+  <button id="go">Mulai kamera</button>
+  <div id="err" role="alert"></div>
+  <small>Efek neon memakai cahaya berkedip. Hindari jika kamu sensitif terhadap cahaya.</small>
+</div>
+
+<script>
+const MODEL='https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task';
+const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const SEGMODEL='https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+const SEG_MS=45;                       // potong siluet orang ~20x/detik
+const MUSIC='musik.mp3';
+const DET_MS=55;                       // deteksi ~18x/detik, gambar tetap 60fps
+const REDUCE=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const $=s=>document.querySelector(s);
+const stage=$('#stage'),video=$('#v'),cv=$('#c'),pill=$('#pill');
+const ctx=cv.getContext('2d',{desynchronized:true});
+let recognizer=null,stream=null,facing='user',W=0,H=0;
+
+function resize(){
+  const dpr=Math.min(devicePixelRatio||1,1.5);
+  W=innerWidth;H=innerHeight;cv.width=W*dpr;cv.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+addEventListener('resize',resize);resize();
+function map(p){
+  const vw=video.videoWidth||1,vh=video.videoHeight||1,s=Math.max(W/vw,H/vh);
+  return{x:p.x*vw*s+(W-vw*s)/2,y:p.y*vh*s+(H-vh*s)/2};
+}
+
+/* ---------- sprite cahaya (dibuat sekali, dipakai ulang agar ringan) ---------- */
+function sprite(n,stops){
+  const c=document.createElement('canvas');c.width=c.height=n;const g=c.getContext('2d');
+  const r=g.createRadialGradient(n/2,n/2,0,n/2,n/2,n/2);stops.forEach(([o,col])=>r.addColorStop(o,col));
+  g.fillStyle=r;g.fillRect(0,0,n,n);return c;
+}
+const CLOUD=sprite(128,[[0,'rgba(228,233,242,.95)'],[1,'rgba(228,233,242,0)']]);
+const SPARK=['#ff3cac','#39ff88','#39d4ff','#ffd24d','#b46bff'].map(c=>sprite(64,[[0,'rgba(255,255,255,1)'],[.3,c],[1,'rgba(0,0,0,0)']]));
+
+/* ---------- audio ---------- */
+let ac=null,analyser=null,fdata=null,musicGain=null,rainGain=null,audioEl=null,audioOK=false;
+function initAudio(){
+  try{
+    ac=new(window.AudioContext||window.webkitAudioContext)();ac.resume();
+    analyser=ac.createAnalyser();analyser.fftSize=256;fdata=new Uint8Array(analyser.frequencyBinCount);
+    musicGain=ac.createGain();musicGain.gain.value=0;musicGain.connect(ac.destination);
+    audioEl=new Audio(MUSIC);audioEl.loop=true;audioEl.preload='auto';audioOK=true;
+    audioEl.addEventListener('error',()=>{audioOK=false});
+    const src=ac.createMediaElementSource(audioEl);src.connect(analyser);src.connect(musicGain);
+    audioEl.play().then(()=>audioEl.pause()).catch(()=>{});   // "buka kunci" audio di iOS
+    // suara hujan: noise yang disaring
+    const len=ac.sampleRate*2,buf=ac.createBuffer(1,len,ac.sampleRate),d=buf.getChannelData(0);
+    for(let i=0;i<len;i++)d[i]=Math.random()*2-1;
+    const ns=ac.createBufferSource();ns.buffer=buf;ns.loop=true;
+    const bp=ac.createBiquadFilter();bp.type='bandpass';bp.frequency.value=2600;bp.Q.value=.5;
+    rainGain=ac.createGain();rainGain.gain.value=0;ns.connect(bp);bp.connect(rainGain);rainGain.connect(ac.destination);ns.start();
+  }catch(e){ac=null;console.warn(e)}
+}
+const NOTES=[784,988,1175,1568,1319];let noteI=0;
+function chime(){
+  if(!ac)return;const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+  o.type='sine';o.frequency.value=NOTES[noteI++%NOTES.length];
+  g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.12,t+.02);g.gain.exponentialRampToValueAtTime(.0001,t+.6);
+  o.connect(g);g.connect(ac.destination);o.start(t);o.stop(t+.65);
+}
+
+/* ---------- model & kamera ---------- */
+let segmenter=null;
+async function loadModel(){
+  const lib=await import(LIB+'/+esm');
+  const fs=await lib.FilesetResolver.forVisionTasks(LIB+'/wasm');
+  const o=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numHands:2});
+  try{recognizer=await lib.GestureRecognizer.createFromOptions(fs,o('GPU'))}
+  catch(e){recognizer=await lib.GestureRecognizer.createFromOptions(fs,o('CPU'))}
+  loadSeg(lib,fs);                     // model siluet dimuat di latar belakang
+}
+async function loadSeg(lib,fs){
+  const o=d=>({baseOptions:{modelAssetPath:SEGMODEL,delegate:d},runningMode:'IMAGE',outputCategoryMask:true,outputConfidenceMasks:false});
+  try{segmenter=await lib.ImageSegmenter.createFromOptions(fs,o('GPU'))}
+  catch(e){try{segmenter=await lib.ImageSegmenter.createFromOptions(fs,o('CPU'))}catch(e2){console.warn(e2)}}
+}
+async function startCam(){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:960},height:{ideal:540}},audio:false});
+  video.srcObject=stream;await video.play();
+  stage.classList.toggle('mirror',facing==='user');
+}
+$('#go').addEventListener('click',async()=>{
+  const b=$('#go'),err=$('#err');b.disabled=true;err.textContent='';b.textContent='Memuat model…';
+  initAudio();
+  try{await startCam();await loadModel();$('#intro').classList.add('hide');$('#flip').style.display='block';requestAnimationFrame(loop)}
+  catch(e){
+    b.disabled=false;b.textContent='Coba lagi';
+    err.textContent=(e&&e.name==='NotAllowedError')?'Izin kamera ditolak. Aktifkan izin kamera lalu coba lagi.':'Gagal memulai. Pastikan ada internet (untuk memuat model) dan halaman dibuka lewat https.';
+    console.error(e);
+  }
+});
+$('#flip').addEventListener('click',async()=>{
+  facing=facing==='user'?'environment':'user';
+  try{await startCam()}catch(e){facing=facing==='user'?'environment':'user'}
+});
+
+/* ---------- deteksi gestur ---------- */
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const ext=(l,tip,pip)=>dist(l[tip],l[0])>dist(l[pip],l[0])*1.15;
+const isRock=l=>ext(l,8,6)&&ext(l,20,18)&&!ext(l,12,10)&&!ext(l,16,14);
+const hTarget={x:0,y:0},hPos={x:0,y:0};
+
+function detect(res){
+  const hands=res.landmarks||[],cats=(res.gestures||[]).map(g=>g[0]&&g[0].categoryName);
+  if(hands.length===2){
+    const[a,b]=hands,size=(dist(a[0],a[9])+dist(b[0],b[9]))/2;
+    if(dist(a[4],b[4])<size*.9&&dist(a[8],b[8])<size){
+      const q=[a[4],b[4],a[8],b[8]],c=map({x:q.reduce((s,p)=>s+p.x,0)/4,y:q.reduce((s,p)=>s+p.y,0)/4});
+      hTarget.x=c.x;hTarget.y=c.y;return'heart';
+    }
+  }
+  if(cats.includes('Thumb_Down'))return'rain';
+  if(hands.some(isRock)||cats.includes('ILoveYou'))return'neon';
+  return null;
+}
+let cur=null,cand=null,candN=0,missN=0,transFlash=0;
+function setCur(v){cur=v;transFlash=1}
+function update(f){
+  if(f===cur){missN=0;cand=null;return}
+  if(f){if(f===cand)candN++;else{cand=f;candN=1}if(candN>=3){setCur(f);cand=null;candN=0;missN=0}}
+  else{cand=null;if(cur&&++missN>7)setCur(null)}
+}
+
+/* ---------- siluet orang: efek di belakang, orang di depan ---------- */
+const sc=document.createElement('canvas'),sx=sc.getContext('2d');
+const mc=document.createElement('canvas'),mx=mc.getContext('2d');
+const pc=document.createElement('canvas'),px=pc.getContext('2d');
+let maskReady=false,lastSeg=0;
+function segment(){
+  const vw=video.videoWidth,vh=video.videoHeight;if(!vw)return;
+  const w=256,h=Math.round(256*vh/vw);
+  if(sc.width!==w||sc.height!==h){sc.width=w;sc.height=h}
+  sx.drawImage(video,0,0,w,h);
+  const r=segmenter.segment(sc),cm=r.categoryMask,mw=cm.width,mh=cm.height,m=cm.getAsUint8Array();
+  if(mc.width!==mw||mc.height!==mh){mc.width=mw;mc.height=mh}
+  const id=mx.createImageData(mw,mh),d=id.data;
+  for(let i=0;i<m.length;i++){const k=i<<2;d[k]=d[k+1]=d[k+2]=255;d[k+3]=m[i]?255:0}
+  mx.putImageData(id,0,0);maskReady=true;
+  if(r.close)r.close();
+}
+function drawPerson(a){
+  if(!maskReady||a<.01)return;
+  const vw=video.videoWidth,vh=video.videoHeight,pw=Math.min(960,vw),ph=Math.round(pw*vh/vw);
+  if(pc.width!==pw||pc.height!==ph){pc.width=pw;pc.height=ph}
+  px.globalCompositeOperation='source-over';px.clearRect(0,0,pw,ph);px.drawImage(video,0,0,pw,ph);
+  px.globalCompositeOperation='destination-in';px.drawImage(mc,0,0,pw,ph);
+  const s=Math.max(W/vw,H/vh);
+  ctx.globalAlpha=Math.min(1,a*1.4);
+  ctx.drawImage(pc,(W-vw*s)/2,(H-vh*s)/2,vw*s,vh*s);
+  ctx.globalAlpha=1;
+}
+
+/* ---------- efek ---------- */
+const lv={rain:0,heart:0,neon:0};
+let drops=[],hearts=[],glitter=[],flash=0,bass=0,avgBass=0,lastBeat=0;
+const stars=Array.from({length:46},()=>({x:Math.random(),y:Math.random(),sp:.3+Math.random(),ph:Math.random()*6.3,c:Math.random()*5|0}));
+
+function drawHeart(x,y,s){
+  ctx.beginPath();ctx.moveTo(x,y+s*.4);
+  ctx.bezierCurveTo(x-s*1.1,y-s*.2,x-s*.6,y-s,x,y-s*.4);
+  ctx.bezierCurveTo(x+s*.6,y-s,x+s*1.1,y-s*.2,x,y+s*.4);ctx.fill();
+}
+function fxRain(t){
+  const a=lv.rain;if(a<.01)return;
+  ctx.fillStyle=`rgba(36,48,68,${.38*a})`;ctx.fillRect(0,0,W,H);
+  const base=-70+150*a,r0=Math.max(70,W*.14);
+  ctx.globalAlpha=a;
+  for(let i=0;i<11;i++){
+    const x=i/10*W+Math.sin(t*.0006+i)*14,y=base+Math.sin(t*.0009+i*1.7)*10,r=(r0+(i%3)*22)*2;
+    ctx.drawImage(CLOUD,x-r/2,y-r/2,r,r);
+  }
+  ctx.globalAlpha=1;
+  if(cur==='rain')for(let i=0;i<6;i++)drops.push({x:Math.random()*W,y:base+40,v:14+Math.random()*10,l:10+Math.random()*14});
+  ctx.strokeStyle=`rgba(190,208,228,${.8*a})`;ctx.lineWidth=1.6;ctx.lineCap='round';ctx.beginPath();
+  for(const d of drops){ctx.moveTo(d.x,d.y);ctx.lineTo(d.x-2,d.y+d.l);d.y+=d.v}
+  ctx.stroke();drops=drops.filter(d=>d.y<H+20);
+}
+function fxHeart(dt){
+  if(cur==='heart'){
+    for(let i=0;i<2;i++)hearts.push({x:hPos.x+(Math.random()-.5)*120,y:hPos.y-30,vx:(Math.random()-.5)*1.6,vy:-(1.6+Math.random()*2.4),s:10+Math.random()*20,life:1,ph:Math.random()*6.3});
+  }
+  if(!hearts.length)return;
+  const k=dt/16.7;
+  for(const h of hearts){
+    h.x+=(h.vx+Math.sin(h.ph+=.08*k)*.8)*k;h.y+=h.vy*k;h.life-=.006*k;
+    ctx.fillStyle=`rgba(255,77,109,${Math.max(h.life,0)})`;drawHeart(h.x,h.y,h.s);
+  }
+  hearts=hearts.filter(h=>h.life>0&&h.y>-40);
+}
+function beam(ox,oy,ang,len,w0,w1,hue,al){
+  const dx=Math.cos(ang),dy=Math.sin(ang),px=-dy,py=dx,ex=ox+dx*len,ey=oy+dy*len;
+  const g=ctx.createLinearGradient(ox,oy,ex,ey);
+  g.addColorStop(0,`hsla(${hue},100%,65%,${al})`);g.addColorStop(1,`hsla(${hue},100%,55%,0)`);
+  ctx.fillStyle=g;ctx.beginPath();
+  ctx.moveTo(ox+px*w0,oy+py*w0);ctx.lineTo(ex+px*w1,ey+py*w1);ctx.lineTo(ex-px*w1,ey-py*w1);ctx.lineTo(ox-px*w0,oy-py*w0);ctx.closePath();ctx.fill();
+}
+function onBeat(t){
+  lastBeat=t;flash=REDUCE?0:1;
+  if(glitter.length<200)for(let i=0;i<16;i++)glitter.push({x:Math.random()*W,y:-10,vx:(Math.random()-.5)*2,vy:2+Math.random()*3,s:8+Math.random()*12,c:Math.random()*5|0,ph:Math.random()*6.3,life:1});
+}
+function audioTick(t){
+  let b=0;
+  if(audioOK&&analyser&&audioEl&&!audioEl.paused){
+    analyser.getByteFrequencyData(fdata);let s=0;for(let i=1;i<6;i++)s+=fdata[i];b=s/5/255;
+    avgBass+=(b-avgBass)*.04;
+    if(b>avgBass*1.22+.08&&t-lastBeat>240)onBeat(t);
+  }else if(lv.neon>.05){                 // tanpa audio: ketukan palsu 128 BPM
+    if(t-lastBeat>469)onBeat(t);b=Math.max(0,1-(t-lastBeat)/469)*.7;
+  }
+  bass+=(b-bass)*.35;
+}
+function fxNeon(t,dt){
+  const a=lv.neon;if(a<.01)return;
+  const p=bass,L=Math.hypot(W,H),hue0=t*.04;
+  ctx.fillStyle=`rgba(10,0,28,${.62*a})`;ctx.fillRect(0,0,W,H);
+  ctx.save();ctx.globalCompositeOperation='lighter';
+  for(let i=0;i<7;i++){                  // lampu moving head dari atas
+    const ang=Math.PI/2+Math.sin(t*.0011*(1+i%3*.35)+i*1.9)*.85;
+    beam(W*(i+.5)/7,-20,ang,L*1.1,3,70+W*.05+p*60,(hue0+i*52)%360,(.5+p*.4)*a);
+  }
+  for(let k=0;k<2;k++){                  // sorot dari dua sudut bawah
+    const ang=(k?Math.PI*1.25:Math.PI*1.75)+Math.sin(t*.0009+k*3)*.45;
+    beam(k?W+10:-10,H+10,ang,L,6,120+p*70,(hue0+k*140+80)%360,(.45+p*.35)*a);
+  }
+  ctx.lineWidth=1.6;                     // kipas laser
+  for(let i=0;i<14;i++){
+    const ang=Math.PI/2+(i-6.5)*.12*Math.sin(t*.0008)+Math.sin(t*.0015+i)*.12;
+    ctx.strokeStyle=`hsla(${(120+i*8+t*.02)%360},100%,60%,${.65*a})`;
+    ctx.beginPath();ctx.moveTo(W/2,-10);ctx.lineTo(W/2+Math.cos(ang)*L,-10+Math.sin(ang)*L);ctx.stroke();
+  }
+  const e=Math.min(W,H)*.22*(1+p*.5),col=`hsla(${(hue0+180)%360},100%,60%,${(.45+p*.4)*a})`;
+  const eg=(x0,y0,x1,y1,rx,ry,rw,rh)=>{const g=ctx.createLinearGradient(x0,y0,x1,y1);g.addColorStop(0,col);g.addColorStop(1,'rgba(0,0,0,0)');ctx.fillStyle=g;ctx.fillRect(rx,ry,rw,rh)};
+  eg(0,0,e,0,0,0,e,H);eg(W,0,W-e,0,W-e,0,e,H);eg(0,H,0,H-e,0,H-e,W,e);eg(0,0,0,e,0,0,W,e);
+  for(const s of stars){                 // kilau bola disko
+    const tw=(Math.sin(t*.006*s.sp+s.ph)+1)/2,x=((s.x+t*.00004*s.sp)%1)*W,z=14+tw*26+p*10;
+    ctx.globalAlpha=tw*a*.9;ctx.drawImage(SPARK[s.c],x-z/2,s.y*H-z/2,z,z);
+  }
+  const k=dt/16.7;                       // glitter emas jatuh
+  for(const g of glitter){
+    g.x+=g.vx*k;g.y+=g.vy*k;g.life-=.008*k;
+    ctx.globalAlpha=Math.max(g.life,0)*a*(.5+.5*Math.sin(t*.02+g.ph));ctx.drawImage(SPARK[g.c],g.x-g.s/2,g.y-g.s/2,g.s,g.s);
+  }
+  glitter=glitter.filter(g=>g.life>0&&g.y<H+20);
+  ctx.globalAlpha=1;
+  if(flash>.01){ctx.fillStyle=`hsla(${(hue0+60)%360},100%,82%,${flash*.22*a})`;ctx.fillRect(0,0,W,H);flash-=dt*.004}
+  ctx.restore();
+}
+
+const LABEL={rain:'🌧️ Hujan',heart:'💖 Hati',neon:'🪩 Neon dugem'};
+const GLOW={rain:'0 0 18px #9fb4c9',heart:'0 0 18px #ff4d6d',neon:'0 0 22px #ff3cac'};
+let shown='';
+function draw(t,dt){
+  for(const k in lv)lv[k]+=((cur===k?1:0)-lv[k])*(1-Math.exp(-dt*(cur===k?5:3.5)/1000));
+  const hk=1-Math.exp(-dt/60);hPos.x+=(hTarget.x-hPos.x)*hk;hPos.y+=(hTarget.y-hPos.y)*hk;
+  audioTick(t);
+  if(ac){
+    const on=cur==='neon';
+    musicGain.gain.setTargetAtTime(on?.9:0,ac.currentTime,.2);   // musik fade in/out halus
+    rainGain.gain.setTargetAtTime(lv.rain*.22,ac.currentTime,.1);
+    if(audioEl&&audioOK){
+      if(on&&audioEl.paused){audioEl.currentTime=0;audioEl.play().catch(()=>{audioOK=false})}   // selalu mulai dari awal lagu
+      else if(!on&&lv.neon<.02&&!audioEl.paused)audioEl.pause();
+    }
+    if(cur==='heart'&&t-(draw.lc||0)>230){draw.lc=t;chime()}
+  }
+  ctx.clearRect(0,0,W,H);
+  fxRain(t);fxNeon(t,dt);drawPerson(Math.max(lv.rain,lv.neon));fxHeart(dt);
+  if(transFlash>.01){ctx.fillStyle=`rgba(255,255,255,${transFlash*.12})`;ctx.fillRect(0,0,W,H);transFlash-=dt*.003}
+  const label=cur?LABEL[cur]:'Tunjukkan gestur ke kamera';
+  if(label!==shown){pill.textContent=label;pill.style.boxShadow=cur?GLOW[cur]:'none';shown=label}
+}
+
+/* ---------- loop ---------- */
+let lastT=0,lastDet=0,lastVT=-1;
+function loop(t){
+  requestAnimationFrame(loop);
+  const dt=Math.min(50,t-lastT||16);lastT=t;
+  try{
+    if(recognizer&&video.readyState>=2){
+      if(t-lastDet>DET_MS&&video.currentTime!==lastVT){
+        lastDet=t;lastVT=video.currentTime;
+        update(detect(recognizer.recognizeForVideo(video,performance.now())));
+      }else if(segmenter&&(cur==='neon'||cur==='rain'||lv.neon>.02||lv.rain>.02)&&t-lastSeg>SEG_MS&&t-lastDet>18){
+        lastSeg=t;
+        try{segment()}catch(e){console.warn(e);segmenter=null}
+      }
+    }
+    draw(t,dt);
+  }catch(e){console.error(e)}
+}
+</script>
+</body>
+</html>
